@@ -15,6 +15,7 @@ MANIFEST_HINT = (
 )
 
 DEFAULT_AUDIO_ROOT_NAME = "AT_ADD_BTP"
+RAW_DATASET_PARTS = ("data", "raw", "AT_ADD")
 _SPLIT_DIRS = ("train", "dev", "eval")
 
 
@@ -79,7 +80,12 @@ def audio_path_from_row(row, project_root, audio_root_name=None):
     explicit_path = row.get("audio_path") if hasattr(row, "get") else None
     if explicit_path is not None and pd.notna(explicit_path) and str(explicit_path):
         path = Path(str(explicit_path))
-        return path if path.is_absolute() else Path(project_root) / path
+        resolved = path if path.is_absolute() else Path(project_root) / path
+        # Reworked manifests record the raw dataset path, which is absent when only the
+        # configured audio root was copied. Any other missing path is returned as is, so
+        # a missing degraded file fails instead of silently loading the clean clip.
+        if resolved.is_file() or path.parts[:3] != RAW_DATASET_PARTS:
+            return resolved
 
     root = resolve_audio_root(project_root, audio_root_name)
     folder = row["folder"] if "folder" in row and pd.notna(row["folder"]) else row["split"]
