@@ -16,6 +16,26 @@ def test_audio_path_uses_original_folder(tmp_path):
     assert path == tmp_path / "audio" / "train" / "clip.flac"
 
 
+def test_recorded_raw_path_falls_back_to_the_audio_root(tmp_path):
+    clip = tmp_path / "audio" / "train" / "clip.flac"
+    clip.parent.mkdir(parents=True)
+    clip.touch()
+    row = {"name": "clip.flac", "split": "dev", "folder": "train", "audio_path": "data/raw/AT_ADD/train/clip.flac"}
+    assert audio_path_from_row(row, tmp_path, "audio") == clip
+
+    raw = tmp_path / row["audio_path"]
+    raw.parent.mkdir(parents=True)
+    raw.touch()
+    assert audio_path_from_row(row, tmp_path, "audio") == raw
+
+
+def test_missing_degraded_file_does_not_fall_back_to_the_clean_clip(tmp_path):
+    (tmp_path / "audio" / "train").mkdir(parents=True)
+    (tmp_path / "audio" / "train" / "clip.flac").touch()
+    row = {"name": "clip.flac", "split": "train", "audio_path": "degraded/mp3_32k/clip.flac"}
+    assert audio_path_from_row(row, tmp_path, "audio") == tmp_path / "degraded/mp3_32k/clip.flac"
+
+
 def test_reworked_subset_sample_files_exist():
     root = find_project_root()
     manifest_dir = root / "reworked_subset" / "manifests"
