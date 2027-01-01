@@ -5,12 +5,36 @@ The same score is used for every mode, so M0, M1, M2, and M3 stay comparable.
 
 import numpy as np
 import torch
+from sklearn.metrics import roc_auc_score
 
 from src.datasets.atadd_manifest_dataset import stratified_indices
 from src.evaluation.metrics import calculate_metrics
 from src.evaluation.prediction_analysis import type_average_f1
 from src.robustness.conditions import all_training_conditions
 from src.robustness.degrade import degrade
+
+
+SELECTION_METRICS = ("macro_f1", "type_avg_macro_f1", "type_avg_auroc")
+
+
+def check_selection_metric(name):
+    if name not in SELECTION_METRICS:
+        raise ValueError(f"selection.clean_metric must be one of {SELECTION_METRICS}, got {name!r}")
+
+
+def type_average_auroc(labels, scores, types):
+    """Unweighted mean of the per-type AUROC. Needs no decision threshold.
+
+    Types with a single class have no AUROC and are left out. Returns NaN if no
+    type has both classes.
+    """
+    labels, scores, types = np.asarray(labels), np.asarray(scores), np.asarray(types)
+    values = []
+    for name in np.unique(types):
+        mask = types == name
+        if len(np.unique(labels[mask])) == 2:
+            values.append(roc_auc_score(labels[mask], scores[mask]))
+    return float(np.mean(values)) if values else float("nan")
 
 
 def checkpoint_is_eligible(epoch, mode, eligible_from_final_stage, final_stage_epoch):
@@ -37,8 +61,8 @@ def select_degraded_dev_indices(df, num_samples, seed):
 def selection_score(clean_score, degraded_score=None, use_degraded_dev=False):
     """Score used to keep a checkpoint. The same rule is used for every mode.
 
-    ``clean_score`` is development Macro-F1, or type-averaged Macro-F1 when
-    ``selection.clean_metric`` is ``type_avg_macro_f1``.
+    ``clean_score`` is the metric named by ``selection.clean_metric``:
+    Macro-F1, type-averaged Macro-F1, or type-averaged AUROC.
 
     With ``selection.use_degraded_dev`` off, the score is ``clean_score`` on the
     full development loader.
@@ -61,17 +85,15 @@ def selection_score(clean_score, degraded_score=None, use_degraded_dev=False):
 
 
 def metric_value(labels, scores, types, clean_metric):
-    """Macro-F1 or type-averaged Macro-F1 at threshold 0.5."""
+    """Selection metric. The two Macro-F1 options use threshold 0.5."""
+    check_selection_metric(clean_metric)
     labels = np.asarray(labels)
     scores = np.asarray(scores)
     metrics, _ = calculate_metrics(labels, scores)
     types = np.asarray(types)
     if len(types) == len(labels) and len(labels):
         metrics["type_avg_macro_f1"] = type_average_f1(labels, scores, types, 0.5)
-    if clean_metric not in ("macro_f1", "type_avg_macro_f1"):
-        raise ValueError(
-            f"selection.clean_metric must be 'macro_f1' or 'type_avg_macro_f1', got {clean_metric!r}"
-        )
+        metrics["type_avg_auroc"] = type_average_auroc(labels, scores, types)
     value = metrics.get(clean_metric)
     if value is None or (isinstance(value, float) and np.isnan(value)):
         raise ValueError(f"Could not compute selection metric {clean_metric}")

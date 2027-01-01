@@ -1,0 +1,69 @@
+# Stage 1 of the FT-RCL fixes. e7_ft_rcl_atadd_v1.yaml is kept for the published runs.
+experiment: E7-ft-rcl-stage1
+input_preprocessing_version: v4.0_24khz_repeat_pad
+
+baseline_metrics_path: experiments/baselines/E1_v4/E1_ATADD_eval_metrics_v4.json
+logmel_stats_path: experiments/baselines/E1_v4/E1_ATADD_logmel_stats_v4.json
+
+dataset:
+  audio_root: reworked_subset
+  train_manifest: reworked_subset/manifests/train_manifest.csv
+  dev_manifest: reworked_subset/manifests/dev_manifest.csv
+  eval_manifest: reworked_subset/manifests/eval_manifest.csv
+
+audio:
+  sample_rate: 24000
+  segment_seconds: 4
+
+spectrogram:
+  n_fft: 1024
+  win_length: 600
+  hop_length: 240
+  n_mels: 80
+  log_epsilon: 1.0e-10
+
+training:
+  seed: 42
+  batch_size: 32
+  epochs: 40
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  patience: 5
+  # Every degradation is on from epoch 1, so there is no later stage to wait for.
+  min_epoch_for_early_stop: 6
+  num_workers: 4
+  prefetch_factor: 2
+  pin_memory: true
+
+ft_rcl:
+  # Clean and degraded classification count equally.
+  beta: 1.0
+  gamma_pc: 1.0
+  gamma_ftsc: 0.5
+  # Block 3 still has about 10 frequency rows. The last block has 3.
+  signature_stage: 3
+  pc_loss: mse
+  gate: full
+  # Weight each clip's own coherence, not the batch average.
+  gate_scope: per_clip
+  # Coherence moves the degraded view towards the clean view, never the reverse.
+  detach_clean: true
+  # Music and sound get the same weight as speech and singing.
+  uniform_type_weights: true
+  type_alpha:
+    speech: 1.0
+    singing: 1.0
+    music: 1.0
+    sound: 1.0
+  curriculum:
+    epoch_milestones: [1]
+    severity_milestones: [4]
+
+selection:
+  # The same rule for every run: mean type-averaged AUROC of one fixed development
+  # subset, scored clean and degraded.
+  eligible_from_final_stage: true
+  use_degraded_dev: true
+  clean_metric: type_avg_auroc
+  degraded_dev_samples: 800
+  degraded_dev_seed: 42
