@@ -17,8 +17,16 @@ def _as_distribution(p, eps=_JS_EPS):
     return p
 
 
-def jensen_shannon_divergence(p, q, eps=_JS_EPS):
-    """Mean Jensen-Shannon divergence between two-class distributions, in FP32.
+def _reduce(values, reduction):
+    if reduction == "mean":
+        return values.mean()
+    if reduction == "none":
+        return values
+    raise ValueError(f"Unknown reduction: {reduction}")
+
+
+def jensen_shannon_divergence(p, q, eps=_JS_EPS, reduction="mean"):
+    """Jensen-Shannon divergence between two-class distributions, in FP32.
 
     Probabilities are clamped away from zero before the logarithm. The per-example
     value is clamped at zero so a tiny negative from rounding cannot enter the loss.
@@ -29,14 +37,15 @@ def jensen_shannon_divergence(p, q, eps=_JS_EPS):
     m = m / m.sum(dim=-1, keepdim=True)
     kl_pm = torch.sum(p * (p.log() - m.log()), dim=-1)
     kl_qm = torch.sum(q * (q.log() - m.log()), dim=-1)
-    return (0.5 * (kl_pm + kl_qm)).clamp(min=0.0).mean()
+    return _reduce((0.5 * (kl_pm + kl_qm)).clamp(min=0.0), reduction)
 
 
-def prediction_coherence_loss(p_clean, p_deg, pc_loss="mse"):
+def prediction_coherence_loss(p_clean, p_deg, pc_loss="mse", reduction="mean"):
     """Coherence between the clean and degraded predictions.
 
     ``mse`` is the mean squared difference of P(fake). ``js`` is the
-    Jensen-Shannon divergence of the two-class distributions.
+    Jensen-Shannon divergence of the two-class distributions. ``reduction="none"``
+    returns one value per clip.
     """
     if pc_loss == "mse":
         p_clean = p_clean.float()
@@ -44,17 +53,19 @@ def prediction_coherence_loss(p_clean, p_deg, pc_loss="mse"):
         if p_clean.ndim == 2:
             p_clean = p_clean[:, 1]
             p_deg = p_deg[:, 1]
-        return torch.mean((p_clean - p_deg) ** 2)
+        return _reduce((p_clean - p_deg) ** 2, reduction)
 
     if pc_loss == "js":
-        return jensen_shannon_divergence(p_clean, p_deg)
+        return jensen_shannon_divergence(p_clean, p_deg, reduction=reduction)
 
     raise ValueError(f"Unknown pc_loss: {pc_loss}")
 
 
-def ftsc_loss(s_clean, s_deg):
-    cos = (s_clean * s_deg).sum(dim=-1)
-    return torch.mean(1.0 - cos)
+def ftsc_loss(s_clean, s_deg, reduction="mean"):
+    distance = 1.0 - (s_clean * s_deg).sum(dim=-1)
+    if reduction == "none":
+        return distance.flatten(1).mean(dim=1) if distance.ndim > 1 else distance
+    return _reduce(distance, reduction)
 
 
 def type_gating_weights(types, type_alpha, p_clean, gate="full", uniform_type_weights=False):
@@ -112,6 +123,31 @@ def robustness_weight(
     return (per_example * float(severity_eta)).mean()
 
 
+def per_clip_robustness_weight(
+    types,
+    type_alpha,
+    p_clean,
+    severity_eta,
+    gate="full",
+    uniform_type_weights=False,
+):
+    """One weight per clip, with the same factors as ``robustness_weight``.
+
+    ``severity_eta`` is a scalar or one value per clip.
+    """
+    eta = torch.as_tensor(severity_eta, device=p_clean.device, dtype=torch.float32)
+    if gate == "none":
+        return eta.expand(len(types))
+
+    return eta * type_gating_weights(
+        types,
+        type_alpha,
+        p_clean,
+        gate=gate,
+        uniform_type_weights=uniform_type_weights,
+    )
+
+
 def ft_rcl_loss(
     logits_clean,
     logits_deg,
@@ -128,7 +164,21 @@ def ft_rcl_loss(
     gate="full",
     pc_loss="mse",
     uniform_type_weights=False,
+    gate_scope="batch",
+    detach_clean=False,
 ):
+    """Dual classification loss plus the gated coherence terms.
+
+    ``gate_scope="batch"`` multiplies the batch-mean weight by the batch-mean
+    coherence, so every clip in a batch gets the same weight. ``"per_clip"``
+    weights each clip's own coherence before averaging.
+
+    ``detach_clean`` stops coherence gradients through the clean view, so only the
+    degraded view moves. The clean view still learns from its classification loss.
+    """
+    if gate_scope not in ("batch", "per_clip"):
+        raise ValueError(f"Unknown gate_scope: {gate_scope}")
+
     if criterion is None:
         criterion = nn.CrossEntropyLoss()
 
@@ -146,19 +196,23 @@ def ft_rcl_loss(
     loss_cls_clean = criterion(logits_clean, labels)
     loss_cls_deg = criterion(logits_deg, labels)
 
-    l_pc = prediction_coherence_loss(p_clean_full, p_deg_full, pc_loss=pc_loss)
-    l_ftsc = ftsc_loss(s_clean, s_deg)
-    w_rob = robustness_weight(
-        types,
-        type_alpha,
-        p_clean,
-        severity_eta,
-        gate=gate,
-        uniform_type_weights=uniform_type_weights,
-    )
+    pc_target = p_clean_full.detach() if detach_clean else p_clean_full
+    sig_target = s_clean.detach() if detach_clean else s_clean
+    pc_per_clip = prediction_coherence_loss(pc_target, p_deg_full, pc_loss=pc_loss, reduction="none")
+    ftsc_per_clip = ftsc_loss(sig_target, s_deg, reduction="none")
+    l_pc = pc_per_clip.mean()
+    l_ftsc = ftsc_per_clip.mean()
 
-    robust = gamma_pc * l_pc + gamma_ftsc * l_ftsc
-    total = loss_cls_clean + beta * loss_cls_deg + w_rob * robust
+    gate_args = {"gate": gate, "uniform_type_weights": uniform_type_weights}
+    if gate_scope == "per_clip":
+        weights = per_clip_robustness_weight(types, type_alpha, p_clean, severity_eta, **gate_args)
+        w_rob = weights.mean()
+        coherence = (weights * (gamma_pc * pc_per_clip + gamma_ftsc * ftsc_per_clip)).mean()
+    else:
+        w_rob = robustness_weight(types, type_alpha, p_clean, severity_eta, **gate_args)
+        coherence = w_rob * (gamma_pc * l_pc + gamma_ftsc * l_ftsc)
+
+    total = loss_cls_clean + beta * loss_cls_deg + coherence
 
     parts = {
         "loss_cls_clean": loss_cls_clean.detach(),
@@ -166,6 +220,7 @@ def ft_rcl_loss(
         "l_pc": l_pc.detach(),
         "l_ftsc": l_ftsc.detach(),
         "w_rob": w_rob.detach(),
+        "coherence": coherence.detach(),
     }
 
     return total, parts
