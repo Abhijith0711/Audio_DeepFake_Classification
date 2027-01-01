@@ -23,9 +23,11 @@ from src.training.schedulers.robustness_curriculum import (
 )
 from src.training.selection import (
     cache_degraded_dev,
+    check_selection_metric,
     checkpoint_is_eligible,
     metric_value,
     selection_score,
+    type_average_auroc,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,8 @@ class Trainer:
         self.gate = ft_cfg.get("gate", "full")
         self.pc_loss = ft_cfg.get("pc_loss", "mse")
         self.uniform_type_weights = bool(ft_cfg.get("uniform_type_weights", False))
+        self.gate_scope = ft_cfg.get("gate_scope", "batch")
+        self.detach_clean = bool(ft_cfg.get("detach_clean", False))
         self.signature_stage = int(ft_cfg.get("signature_stage", 3))
         self.type_alpha = ft_cfg.get(
             "type_alpha",
@@ -86,6 +90,7 @@ class Trainer:
             self.subband = self.model.subband_pool
 
         self.history = []
+        self.loss_parts = {}
         self.best_score = -1e9
         self.best_epoch = 0
         self.best_max_severity = None
@@ -147,6 +152,7 @@ class Trainer:
         running_loss = 0.0
         correct = 0
         total = 0
+        part_sums = {}
 
         paired = self.mode != "M0"
 
@@ -161,7 +167,8 @@ class Trainer:
 
                 if isinstance(meta, list):
                     severities = [m["severity"] for m in meta]
-                    eta = float(np.mean([severity_eta(s, max_sev) for s in severities]))
+                    etas = [severity_eta(s, max_sev) for s in severities]
+                    eta = etas if self.gate_scope == "per_clip" else float(np.mean(etas))
                     types_list = types
                 else:
                     eta = severity_eta(meta.get("severity", 1), max_sev)
@@ -197,7 +204,7 @@ class Trainer:
                     logits_c, logits_d = logits_c.float(), logits_d.float()
                     sig_c, sig_d = sig_c.float(), sig_d.float()
 
-                    loss, _ = ft_rcl_loss(
+                    loss, parts = ft_rcl_loss(
                         logits_c,
                         logits_d,
                         labels,
@@ -213,7 +220,11 @@ class Trainer:
                         gate=self.gate,
                         pc_loss=self.pc_loss,
                         uniform_type_weights=self.uniform_type_weights,
+                        gate_scope=self.gate_scope,
+                        detach_clean=self.detach_clean,
                     )
+                    for name, value in parts.items():
+                        part_sums[name] = part_sums.get(name, 0.0) + float(value) * labels.size(0)
 
                     logits = logits_c
 
@@ -242,6 +253,7 @@ class Trainer:
             running_loss += float(loss.item()) * labels.size(0)
             total += labels.size(0)
 
+        self.loss_parts = {name: value / max(total, 1) for name, value in part_sums.items()}
         return running_loss / max(total, 1), correct / max(total, 1)
 
     @torch.no_grad()
@@ -294,19 +306,15 @@ class Trainer:
         types = np.asarray([str(item.get("type", "unknown")) for item in all_meta])
         if len(types) == len(labels_np) and len(labels_np):
             metrics["type_avg_macro_f1"] = type_average_f1(labels_np, scores_np, types, 0.5)
+            metrics["type_avg_auroc"] = type_average_auroc(labels_np, scores_np, types)
         return metrics, labels_np, scores_np, all_meta
 
     def _full_dev_clean_score(self, dev_metrics):
-        if self.clean_metric == "macro_f1":
-            return float(dev_metrics["macro_f1"])
-        if self.clean_metric == "type_avg_macro_f1":
-            value = dev_metrics.get("type_avg_macro_f1")
-            if value is None:
-                raise ValueError("type-averaged Macro-F1 is missing from the development metrics")
-            return float(value)
-        raise ValueError(
-            f"selection.clean_metric must be 'macro_f1' or 'type_avg_macro_f1', got {self.clean_metric!r}"
-        )
+        check_selection_metric(self.clean_metric)
+        value = dev_metrics.get(self.clean_metric)
+        if value is None or np.isnan(value):
+            raise ValueError(f"{self.clean_metric} is missing from the development metrics")
+        return float(value)
 
     @torch.no_grad()
     def _score_waves(self, waves):
@@ -378,6 +386,7 @@ class Trainer:
                 "dev_macro_f1": dev_metrics["macro_f1"],
                 "dev_type_avg_macro_f1": dev_metrics.get("type_avg_macro_f1"),
                 "dev_auroc": dev_metrics["auroc"],
+                "dev_type_avg_auroc": dev_metrics.get("type_avg_auroc"),
                 "dev_eer": dev_metrics["eer"],
                 "dev_accuracy": dev_metrics["accuracy"],
                 "selection_score": epoch_score,
@@ -386,6 +395,7 @@ class Trainer:
                 "checkpoint_eligible": eligible,
                 "lr": self.optimizer.param_groups[0]["lr"],
                 "mode": self.mode,
+                **{f"train_{name}": value for name, value in self.loss_parts.items()},
             }
 
             self.history.append(row)
